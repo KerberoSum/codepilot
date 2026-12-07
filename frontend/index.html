@@ -451,6 +451,7 @@ body.auth-locked #authModal{display:grid!important;background:var(--bg)}
 
 <!-- VM Agent inner page -->
 <section id="agentPage" class="agent-page" aria-label="VM Agent workspace">
+  <div id="remoteIdleReturnNotice" class="remote-note hidden" role="status">Returned to VM Agent after 1 minute of Remote Screen inactivity. Running jobs continue.</div>
   <header class="agent-page-top">
     <div class="agent-page-brand">
       <div class="logo">&lt;/&gt;</div>
@@ -623,6 +624,7 @@ body.auth-locked #authModal{display:grid!important;background:var(--bg)}
   <div class="remote-body">
     <div class="remote-toolbar">
       <span id="remoteScreenStatus" class="remote-status">Connecting…</span>
+      <label class="agent-secondary" title="Return to VM Agent after 60 seconds without activity. Running jobs continue."><input id="remoteIdleReturnEnabled" type="checkbox" checked onchange="remoteIdleReturnChanged()"> VM Agent after 1 min idle</label>
       <select id="remoteTransportSelect" class="agent-secondary" onchange="remoteTransportChanged()" title="Remote screen transport">
         <option value="auto" selected>Auto · Turbo first</option>
         <option value="turbo">WebSocket Turbo</option>
@@ -769,6 +771,7 @@ This shell runs as the unprivileged codepilot-agent service account.
 </div>
 
 <script src="./markdown-renderer.min.js"></script>
+<script src="./remote-idle.js"></script>
 <script>
 /* =========================================================
    CHANGE ONLY THIS VALUE
@@ -800,6 +803,18 @@ let remotePointerStart=null, remotePointerLast=null, remotePointerDrag=false, re
 let remotePendingClick=null, remoteDoubleClickArmed=false, remoteInputQueue=Promise.resolve(), remoteInputAck=null;
 let remoteProxyComposing=false, remoteProxyCompositionEndedAt=0, remoteTextCompositionEndedAt=0;
 let remoteViewOnly=false, remoteZoom=1, remoteQualityMode="auto", remoteLastInteraction=0, remoteLastFrameMs=0;
+let remoteIdlePendingInputs=0,remoteIdleComposing=false;
+const REMOTE_IDLE_PREF_KEY="codepilot-remote-idle-return-v1";
+const remoteIdleReturn=createRemoteIdleReturn({
+  isBlocked:()=>remotePointerActive||remoteProxyComposing||remoteIdleComposing||remoteIdlePendingInputs>0,
+  onIdle:()=>{
+    if(vmActivePage!=="remote")return;
+    if(document.fullscreenElement)document.exitFullscreen?.().catch(()=>{});
+    switchAppPage("agent");
+    const notice=document.getElementById("remoteIdleReturnNotice");
+    notice?.classList.remove("hidden");
+  }
+});
 let remoteSocket=null, remoteSocketConnectTimer=null, remoteSocketFramePending=false, remoteSocketClosing=false;
 let remoteTransportMode="auto", remoteTurboActive=false, remoteTurboFailed=false, remoteTurboFrameStarted=0, remoteTurboMeta=null;
 const ATTACH_MAX_FILES=5;
@@ -817,8 +832,12 @@ const VM_SYSTEM_DEFAULT_METRICS=["agent","browser","watchdog","cpu","ram","disk"
 ========================================================= */
 document.addEventListener("DOMContentLoaded", bootstrap);
 document.addEventListener("visibilitychange", handleRemoteVisibilityChange);
+["pointerdown","pointermove","pointerup","pointercancel","keydown","input","wheel","compositionstart","compositionend"].forEach(type=>{
+  document.addEventListener(type,remoteIdleActivity,{capture:true,passive:true});
+});
 
 async function bootstrap(){
+  setupRemoteIdleReturn();
   setupResizers();
   loadAccessibilitySettings();
   loadVmSystemPrefs();
@@ -933,6 +952,8 @@ function closeRemoteSocket(){
 }
 
 function stopRemoteScreen(){
+  remoteIdleReturn.leave();
+  remoteIdleComposing=false;remoteProxyComposing=false;
   clearTimeout(remoteScreenTimer);remoteScreenTimer=null;
   remoteScreenBusy=false;remotePointerActive=false;remotePointerDrag=false;
   remotePointerStart=null;remotePointerLast=null;remotePendingMove=null;
@@ -945,12 +966,34 @@ function stopRemoteScreen(){
   }
 }
 
+function setupRemoteIdleReturn(){
+  let enabled=true;
+  try{enabled=localStorage.getItem(REMOTE_IDLE_PREF_KEY)!=="false";}catch{}
+  const input=document.getElementById("remoteIdleReturnEnabled");
+  if(input)input.checked=enabled;
+  remoteIdleReturn.setEnabled(enabled);
+}
+function remoteIdleReturnChanged(){
+  const enabled=document.getElementById("remoteIdleReturnEnabled")?.checked!==false;
+  try{localStorage.setItem(REMOTE_IDLE_PREF_KEY,String(enabled));}catch{}
+  remoteIdleReturn.setEnabled(enabled);
+}
+function remoteIdleActivity(event){
+  if(vmActivePage!=="remote"||!event.isTrusted||
+     !event.target?.closest?.("#remotePage, #remoteClipboardModal"))return;
+  if(event.type==="compositionstart")remoteIdleComposing=true;
+  if(event.type==="compositionend")remoteIdleComposing=false;
+  markRemoteInteraction();
+}
 function markRemoteInteraction(){
   remoteLastInteraction=Date.now();
+  remoteIdleReturn.touch();
 }
 
 function handleRemoteVisibilityChange(){
   if(vmActivePage!=="remote")return;
+  // Recheck elapsed time before reconnecting after background timer throttling.
+  if(remoteIdleReturn.check())return;
   if(document.hidden){
     clearTimeout(remoteScreenTimer);remoteScreenTimer=null;
     clearTimeout(remoteMoveTimer);remoteMoveTimer=null;
@@ -1365,7 +1408,9 @@ function sendRemoteInput(payload,options={}){
   markRemoteInteraction();
   // Serializes HTTPS as well as Turbo requests, including key chords and
   // drag mouse-up, which previously raced ahead of mouse-down.
-  const request=remoteInputQueue.then(()=>sendRemoteInputNow(payload,options));
+  remoteIdlePendingInputs++;
+  const request=remoteInputQueue.then(()=>sendRemoteInputNow(payload,options))
+    .finally(()=>{remoteIdlePendingInputs--;});
   remoteInputQueue=request.then(()=>{},()=>{});
   return request;
 }
@@ -1754,6 +1799,9 @@ function switchAppPage(page){
     updateTerminalCwd();
     setTimeout(()=>document.getElementById("terminalInput")?.focus(),30);
   }else if(page==="remote"){
+    document.getElementById("remoteIdleReturnNotice")?.classList.add("hidden");
+    remoteIdleComposing=false;
+    remoteIdleReturn.enter();
     checkVmAgent(false);
     setTimeout(()=>document.getElementById("remoteStage")?.focus(),30);
     startRemoteTransport();
